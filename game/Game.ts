@@ -8,7 +8,7 @@ import {
   worldScaledPlane,
   type Surface,
 } from "./visuals";
-import { groundAt, moveVertical, pushOut, toWedge, type Solid } from "./terrain";
+import { moveVertical, pushOut, toWedge, type Solid } from "./terrain";
 
 // ゲーム本体。React には依存せず、画面表示用の情報だけ onHud で外へ渡す。
 
@@ -49,14 +49,6 @@ const ENEMY_DAMAGE = 10;
 const ENEMY_ATTACK_INTERVAL = 0.8;
 const MAX_ENEMIES = 40;
 
-// ドローン（空を飛ぶ敵）
-const DRONE_HP = 2;
-const DRONE_DAMAGE = 15;
-const DRONE_SPEED = 7; // 上空を回るときの速さ
-const DRONE_DIVE_SPEED = 16; // 急降下の速さ
-const DRONE_START_TIME = 15; // 開始から何秒でドローンが出始めるか
-const MAX_DRONES = 6;
-
 /** 地上の敵が高台へ登るための目印（坂の下と上） */
 interface Zone {
   minX: number;
@@ -68,27 +60,16 @@ interface Zone {
   rampHigh: THREE.Vector2;
 }
 
-type DronePhase = "circle" | "aim" | "dive" | "recover";
-
 interface Enemy {
-  kind: "ground" | "drone";
   group: THREE.Group;
   bodyMat: THREE.MeshStandardMaterial;
   hp: number;
   attackCd: number;
   flash: number;
-  // 地上の敵
   sideSign: number;
   sideTimer: number;
   velY: number;
   onGround: boolean;
-  // ドローン
-  phase: DronePhase;
-  phaseTimer: number;
-  orbit: number;
-  diveDir: THREE.Vector3;
-  rotors: THREE.Object3D[];
-  eyeMat?: THREE.MeshStandardMaterial;
 }
 
 interface Effect {
@@ -123,18 +104,6 @@ export class Game {
   private enemyBodyGeo = new THREE.CapsuleGeometry(ENEMY_RADIUS, 0.8, 4, 10);
   private enemyHeadGeo = new THREE.SphereGeometry(0.32, 12, 10);
   private enemyHeadMat = new THREE.MeshStandardMaterial({ color: 0xffd9a0, roughness: 0.55 });
-
-  // ドローンの部品（全機で使い回す）
-  private droneBodyGeo = new THREE.SphereGeometry(0.38, 16, 12);
-  private droneArmGeo = new THREE.BoxGeometry(1.5, 0.06, 0.1);
-  private droneRotorGeo = new THREE.CylinderGeometry(0.26, 0.26, 0.02, 16);
-  private droneEyeGeo = new THREE.SphereGeometry(0.11, 12, 8);
-  private droneFrameMat = new THREE.MeshStandardMaterial({ color: 0x23272e, roughness: 0.4, metalness: 0.6 });
-  private droneRotorMat = new THREE.MeshStandardMaterial({
-    color: 0x111111,
-    transparent: true,
-    opacity: 0.55,
-  });
 
   // プレイヤーの状態
   private pos = new THREE.Vector3(0, 0, 0); // 足元の位置
@@ -637,8 +606,7 @@ export class Game {
         enemy.flash = 0.1;
         hitCount++;
         if (enemy.hp <= 0) {
-          // 頭を撃ち抜くか、ドローンを落とすと高得点
-          score += head || enemy.kind === "drone" ? 150 : 100;
+          score += head ? 150 : 100;
           this.killEnemy(enemy);
           this.beep(700, 0.12, "sine", 0.07, 300);
         } else {
@@ -702,13 +670,7 @@ export class Game {
     // 時間がたつほど湧く間隔が短くなる
     this.spawnTimer = Math.max(0.45, 2.2 - this.elapsed * 0.02);
     if (this.enemies.length >= MAX_ENEMIES) return;
-    const drones = this.enemies.filter((e) => e.kind === "drone").length;
-    // 開始からしばらくたつと、3回に1回くらいドローンが来る
-    if (this.elapsed > DRONE_START_TIME && drones < MAX_DRONES && Math.random() < 0.33) {
-      this.spawnDrone();
-    } else {
-      this.spawnGround();
-    }
+    this.spawnEnemy();
   }
 
   /** 外周のどこか、プレイヤーから離れた場所 */
@@ -727,27 +689,7 @@ export class Game {
     return p;
   }
 
-  private newEnemy(kind: Enemy["kind"], group: THREE.Group, bodyMat: THREE.MeshStandardMaterial, hp: number): Enemy {
-    return {
-      kind,
-      group,
-      bodyMat,
-      hp,
-      attackCd: 0.4,
-      flash: 0,
-      sideSign: Math.random() < 0.5 ? -1 : 1,
-      sideTimer: 0,
-      velY: 0,
-      onGround: true,
-      phase: "circle",
-      phaseTimer: 2 + Math.random() * 2,
-      orbit: Math.random() * Math.PI * 2,
-      diveDir: new THREE.Vector3(),
-      rotors: [],
-    };
-  }
-
-  private spawnGround() {
+  private spawnEnemy() {
     const bodyMat = new THREE.MeshStandardMaterial({ color: 0xd0342c, roughness: 0.6 });
     const group = new THREE.Group();
     const body = new THREE.Mesh(this.enemyBodyGeo, bodyMat);
@@ -761,55 +703,26 @@ export class Game {
     this.resolveCollision(group.position, ENEMY_RADIUS, ENEMY_HEIGHT);
     this.scene.add(group);
 
-    const enemy = this.newEnemy("ground", group, bodyMat, ENEMY_HP);
+    const enemy: Enemy = {
+      group,
+      bodyMat,
+      hp: ENEMY_HP,
+      attackCd: 0.4,
+      flash: 0,
+      sideSign: Math.random() < 0.5 ? -1 : 1,
+      sideTimer: 0,
+      velY: 0,
+      onGround: true,
+    };
     body.userData.enemy = enemy;
     head.userData.enemy = enemy;
     head.userData.head = true;
     this.enemies.push(enemy);
   }
 
-  private spawnDrone() {
-    // 胴体（撃たれると白く光る）・4本の腕・回るプロペラ・赤く光る目
-    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x3b4250, roughness: 0.35, metalness: 0.6 });
-    const eyeMat = new THREE.MeshStandardMaterial({ color: 0x220000, emissive: 0xff2a1a, emissiveIntensity: 3 });
-    const group = new THREE.Group();
-    const body = new THREE.Mesh(this.droneBodyGeo, bodyMat);
-    body.scale.set(1, 0.55, 1);
-    body.castShadow = true;
-    const eye = new THREE.Mesh(this.droneEyeGeo, eyeMat);
-    eye.position.set(0, -0.05, 0.33);
-    group.add(body, eye);
-    const enemy = this.newEnemy("drone", group, bodyMat, DRONE_HP);
-    enemy.eyeMat = eyeMat;
-    for (const angle of [Math.PI / 4, -Math.PI / 4]) {
-      const arm = new THREE.Mesh(this.droneArmGeo, this.droneFrameMat);
-      arm.rotation.y = angle;
-      arm.castShadow = true;
-      group.add(arm);
-      arm.userData.enemy = enemy;
-    }
-    for (const [x, z] of [[0.53, 0.53], [-0.53, 0.53], [0.53, -0.53], [-0.53, -0.53]]) {
-      const rotor = new THREE.Mesh(this.droneRotorGeo, this.droneRotorMat);
-      rotor.position.set(x, 0.08, z);
-      group.add(rotor);
-      rotor.userData.enemy = enemy;
-      enemy.rotors.push(rotor);
-    }
-    const p = this.pickSpawnPoint();
-    p.y = 12 + Math.random() * 4;
-    group.position.copy(p);
-    this.scene.add(group);
-    body.userData.enemy = enemy;
-    eye.userData.enemy = enemy;
-    this.enemies.push(enemy);
-    // 出現の合図（高い音）
-    this.beep(1400, 0.12, "sine", 0.03, 1800);
-  }
-
   private removeEnemy(e: Enemy) {
     this.scene.remove(e.group);
     e.bodyMat.dispose();
-    e.eyeMat?.dispose();
   }
 
   private killEnemy(e: Enemy) {
@@ -833,8 +746,7 @@ export class Game {
     const playerZone = this.zoneOf(this.pos.x, this.pos.z, this.pos.y);
 
     for (const e of this.enemies) {
-      if (e.kind === "ground") this.updateGroundEnemy(e, dt, playerZone, dmg);
-      else this.updateDrone(e, dt, dmg);
+      this.updateEnemy(e, dt, playerZone, dmg);
 
       if (e.flash > 0) {
         e.flash -= dt;
@@ -842,8 +754,8 @@ export class Game {
       }
     }
 
-    // 地上の敵どうしが重ならないように押し分ける（高さが違えば押さない）
-    const ground = this.enemies.filter((e) => e.kind === "ground");
+    // 敵どうしが重ならないように押し分ける（高さが違えば押さない）
+    const ground = this.enemies;
     const min = ENEMY_RADIUS * 2;
     for (let i = 0; i < ground.length; i++) {
       for (let j = i + 1; j < ground.length; j++) {
@@ -876,7 +788,7 @@ export class Game {
     }
   }
 
-  private updateGroundEnemy(
+  private updateEnemy(
     e: Enemy,
     dt: number,
     playerZone: Zone | null,
@@ -942,71 +854,6 @@ export class Game {
       dmg.hp -= ENEMY_DAMAGE;
       dmg.hurt++;
     }
-  }
-
-  /**
-   * ドローンの動き：
-   * circle  … プレイヤーの上空を回りながら様子を見る
-   * aim     … 一瞬止まって目が強く光る（急降下の予告）
-   * dive    … プレイヤーに向かって一直線に突っ込む
-   * recover … 当たっても外れても、上空へ戻る
-   */
-  private updateDrone(e: Enemy, dt: number, dmg: { hp: number; hurt: number }) {
-    const p = e.group.position;
-    const chest = new THREE.Vector3(this.pos.x, this.pos.y + 1.2, this.pos.z);
-    for (const r of e.rotors) r.rotation.y += dt * 40;
-    e.phaseTimer -= dt;
-
-    if (e.phase === "circle" || e.phase === "recover") {
-      e.orbit += dt * 0.6;
-      const radius = 9;
-      const target = new THREE.Vector3(
-        this.pos.x + Math.cos(e.orbit) * radius,
-        Math.max(this.pos.y, 0) + 7 + Math.sin(e.orbit * 2) * 1.2,
-        this.pos.z + Math.sin(e.orbit) * radius,
-      );
-      const toT = target.sub(p);
-      const len = toT.length();
-      const speed = e.phase === "recover" ? DRONE_SPEED * 1.3 : DRONE_SPEED;
-      if (len > 0.01) p.addScaledVector(toT, Math.min(1, (speed * dt) / len));
-      e.group.lookAt(chest);
-      if (e.phaseTimer <= 0) {
-        if (e.phase === "recover") {
-          e.phase = "circle";
-          e.phaseTimer = 2.5 + Math.random() * 2;
-        } else {
-          e.phase = "aim";
-          e.phaseTimer = 0.6;
-          this.beep(1200, 0.25, "square", 0.02, 2200);
-        }
-      }
-    } else if (e.phase === "aim") {
-      e.group.lookAt(chest);
-      if (e.eyeMat) e.eyeMat.emissiveIntensity = 3 + Math.sin(performance.now() / 30) * 3 + 4;
-      if (e.phaseTimer <= 0) {
-        e.phase = "dive";
-        e.phaseTimer = 2;
-        e.diveDir.copy(chest).sub(p).normalize();
-        if (e.eyeMat) e.eyeMat.emissiveIntensity = 3;
-      }
-    } else if (e.phase === "dive") {
-      p.addScaledVector(e.diveDir, DRONE_DIVE_SPEED * dt);
-      // 地面や台にぶつかったら止まって戻る
-      const floor = groundAt(this.solids, p.x, p.z, p.y) + 0.4;
-      const hitPlayer = p.distanceTo(chest) < 1.1;
-      if (hitPlayer) {
-        dmg.hp -= DRONE_DAMAGE;
-        dmg.hurt++;
-      }
-      if (hitPlayer || p.y < floor || e.phaseTimer <= 0) {
-        p.y = Math.max(p.y, floor);
-        e.phase = "recover";
-        e.phaseTimer = 1.5;
-      }
-    }
-    const lim = ARENA - 1;
-    p.x = THREE.MathUtils.clamp(p.x, -lim, lim);
-    p.z = THREE.MathUtils.clamp(p.z, -lim, lim);
   }
 
   // ---- 音（素材ファイルを使わず、その場で簡単な音を鳴らす） ----

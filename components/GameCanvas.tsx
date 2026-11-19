@@ -105,7 +105,7 @@ export default function GameCanvas() {
               <li><b>W A S D</b> 移動　<b>Shift</b> 走る　<b>Space</b> ジャンプ</li>
               <li><b>R</b> リロード　<b>Esc</b> 一時停止</li>
               <li>頭に当てると一撃で倒せます</li>
-              <li>坂を登れば高台へ。赤い目が光ったドローンは急降下してきます</li>
+              <li>坂を登れば高台へ。橋の下はくぐれます</li>
             </ul>
           </div>
         </div>
