@@ -1,4 +1,13 @@
 import * as THREE from "three";
+import {
+  SUN_DIR,
+  createSky,
+  loadSurface,
+  setupRenderer,
+  worldScaledBox,
+  worldScaledPlane,
+  type Surface,
+} from "./visuals";
 
 // ゲーム本体。React には依存せず、画面表示用の情報だけ onHud で外へ渡す。
 
@@ -70,6 +79,7 @@ export class Game {
   private raycaster = new THREE.Raycaster();
   private rafId = 0;
   private disposed = false;
+  private sky!: ReturnType<typeof createSky>;
 
   private boxes: Box[] = [];
   private solidMeshes: THREE.Object3D[] = [];
@@ -82,7 +92,7 @@ export class Game {
 
   private enemyBodyGeo = new THREE.CapsuleGeometry(ENEMY_RADIUS, 0.8, 4, 10);
   private enemyHeadGeo = new THREE.SphereGeometry(0.32, 12, 10);
-  private enemyHeadMat = new THREE.MeshStandardMaterial({ color: 0xffd9a0 });
+  private enemyHeadMat = new THREE.MeshStandardMaterial({ color: 0xffd9a0, roughness: 0.55 });
 
   // プレイヤーの状態
   private pos = new THREE.Vector3(0, 0, 0); // 足元の位置
@@ -115,7 +125,7 @@ export class Game {
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.shadowMap.enabled = true;
+    setupRenderer(this.renderer);
     container.appendChild(this.renderer.domElement);
 
     this.camera = new THREE.PerspectiveCamera(75, 1, 0.05, 200);
@@ -126,7 +136,8 @@ export class Game {
 
     // 手に持っている銃（カメラにくっつける）
     this.gun = new THREE.Group();
-    const gunMat = new THREE.MeshStandardMaterial({ color: 0x2b2f38, roughness: 0.5 });
+    // 少し金属っぽくして、空の映り込みが乗るようにする
+    const gunMat = new THREE.MeshStandardMaterial({ color: 0x2e3238, roughness: 0.45, metalness: 0.4 });
     const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.09, 0.55), gunMat);
     const grip = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.18, 0.09), gunMat);
     grip.position.set(0, -0.12, 0.17);
@@ -188,6 +199,7 @@ export class Game {
     window.removeEventListener("blur", this.onBlur);
     if (document.pointerLockElement === this.renderer.domElement) document.exitPointerLock();
     this.audio?.close().catch(() => {});
+    this.sky.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }
@@ -195,37 +207,44 @@ export class Game {
   // ---- ステージ作り ----
 
   private buildWorld() {
-    this.scene.background = new THREE.Color(0x9fc4e8);
-    this.scene.fog = new THREE.Fog(0x9fc4e8, 30, 90);
+    // 空（太陽・雲）と、空の光の映り込み
+    this.sky = createSky(this.renderer, this.scene);
+    // 遠くほど少し霞ませて奥行きを出す
+    this.scene.fog = new THREE.Fog(0xc9d3dc, 40, 160);
 
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x556070, 1.1));
-    const sun = new THREE.DirectionalLight(0xffffff, 1.6);
-    sun.position.set(20, 35, 10);
+    // 空の光は scene.environment が担うので、補助の光は弱め
+    this.scene.add(new THREE.HemisphereLight(0xdfe8f5, 0x4a4136, 0.35));
+    const sun = new THREE.DirectionalLight(0xfff0dc, 5);
+    sun.position.copy(SUN_DIR).multiplyScalar(60);
     sun.castShadow = true;
-    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.mapSize.set(4096, 4096);
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.03;
+    sun.shadow.radius = 3;
     const sc = sun.shadow.camera;
-    sc.left = -ARENA - 2;
-    sc.right = ARENA + 2;
-    sc.top = ARENA + 2;
-    sc.bottom = -ARENA - 2;
-    sc.far = 100;
+    const r = ARENA * 1.25;
+    sc.left = -r;
+    sc.right = r;
+    sc.top = r;
+    sc.bottom = -r;
+    sc.near = 1;
+    sc.far = 140;
     this.scene.add(sun);
 
-    const floor = new THREE.Mesh(
-      new THREE.PlaneGeometry(ARENA * 2, ARENA * 2),
-      new THREE.MeshStandardMaterial({ color: 0x6f7c6a, roughness: 1 }),
-    );
+    // 質感（public/textures/ の画像）
+    const ground = loadSurface(this.renderer, "concrete_floor_worn_001", 4);
+    const concrete = loadSurface(this.renderer, "concrete_wall_008", 3);
+    const wood = loadSurface(this.renderer, "wood_planks_dirt", 2);
+    const metal = loadSurface(this.renderer, "rusty_metal_02", 2.5);
+
+    const floor = new THREE.Mesh(worldScaledPlane(ARENA * 2, ground.tile), ground.material);
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
     this.scene.add(floor);
     this.solidMeshes.push(floor);
 
-    const grid = new THREE.GridHelper(ARENA * 2, ARENA, 0x4d5a4a, 0x5f6c5b);
-    grid.position.y = 0.01;
-    this.scene.add(grid);
-
     // 外周の壁
-    const wallMat = new THREE.MeshStandardMaterial({ color: 0x8a8f99, roughness: 0.9 });
+    const wallMat = concrete;
     const t = 1;
     const h = 5;
     const L = ARENA * 2 + t * 2;
@@ -235,9 +254,9 @@ export class Game {
     this.addBox(ARENA + t / 2, 0, t, L, h, wallMat, false);
 
     // 遮蔽物（x, z, 幅, 奥行き, 高さ）
-    const crateMat = new THREE.MeshStandardMaterial({ color: 0xb08a55, roughness: 0.8 });
-    const blockMat = new THREE.MeshStandardMaterial({ color: 0x5d6b82, roughness: 0.8 });
-    const layout: [number, number, number, number, number, THREE.Material][] = [
+    const crateMat = wood;
+    const blockMat = metal;
+    const layout: [number, number, number, number, number, Surface][] = [
       [8, -6, 3, 3, 3, crateMat],
       [-9, -8, 2.5, 6, 3.2, blockMat],
       [-6, 9, 6, 2.5, 3.2, blockMat],
@@ -260,10 +279,10 @@ export class Game {
     w: number,
     d: number,
     h: number,
-    mat: THREE.Material,
+    surface: Surface,
     collide: boolean,
   ) {
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    const mesh = new THREE.Mesh(worldScaledBox(w, h, d, surface.tile), surface.material);
     mesh.position.set(x, h / 2, z);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
@@ -370,6 +389,7 @@ export class Game {
     this.lastTime = now;
     if (this.hud.status === "playing") this.update(dt);
     this.updateEffects(dt);
+    this.sky.update(this.camera, now / 1000);
     this.renderer.render(this.scene, this.camera);
   };
 
@@ -481,13 +501,13 @@ export class Game {
     const lower = this.reloadTimer > 0 ? 0.18 : 0;
     this.gun.position.set(0.22, -0.2 - lower, -0.45 + this.gunKick * 0.06);
     this.gun.rotation.x = this.gunKick * 0.12 - lower * 2.5;
-    this.muzzleLight.intensity = Math.max(0, this.muzzleLight.intensity - dt * 60);
+    this.muzzleLight.intensity = Math.max(0, this.muzzleLight.intensity - dt * 600);
   }
 
   private shoot() {
     this.fireCd = FIRE_INTERVAL;
     this.gunKick = 1;
-    this.muzzleLight.intensity = 4;
+    this.muzzleLight.intensity = 40;
     this.beep(180, 0.07, "square", 0.06, 60);
 
     this.raycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);

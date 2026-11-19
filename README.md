@@ -17,7 +17,10 @@ npm run dev
 
 - `game/Game.ts` — ゲーム本体（移動・射撃・敵・当たり判定・音）。冒頭の「調整用の数値」で速さや弾数を変えられる
 - `components/GameCanvas.tsx` — 画面表示（体力・スコア・弾数・開始/ゲームオーバー画面）
+- `game/visuals.ts` — 見た目（空・光・質感）。ゲームの動きには関わらない
 - `app/page.tsx` — ページの入口
+- `public/textures/` — 質感の画像（[Poly Haven](https://polyhaven.com)、CC0）
+- `docs/screenshots/` — 変更前後の画面
 
 ## 次に足す候補
 
