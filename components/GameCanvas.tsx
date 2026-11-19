@@ -15,6 +15,10 @@ export default function GameCanvas() {
   useEffect(() => {
     const game = new Game(containerRef.current!, setHud);
     gameRef.current = game;
+    // 開発中だけ、ブラウザの開発者ツールからゲームを触れるようにする（動作確認用）
+    if (process.env.NODE_ENV === "development") {
+      (window as unknown as { __game?: Game }).__game = game;
+    }
     try {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setBest(Number(localStorage.getItem(BEST_KEY)) || 0);
@@ -101,6 +105,7 @@ export default function GameCanvas() {
               <li><b>W A S D</b> 移動　<b>Shift</b> 走る　<b>Space</b> ジャンプ</li>
               <li><b>R</b> リロード　<b>Esc</b> 一時停止</li>
               <li>頭に当てると一撃で倒せます</li>
+              <li>坂を登れば高台へ。赤い目が光ったドローンは急降下してきます</li>
             </ul>
           </div>
         </div>

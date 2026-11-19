@@ -8,6 +8,7 @@ import {
   worldScaledPlane,
   type Surface,
 } from "./visuals";
+import { groundAt, moveVertical, pushOut, toWedge, type Solid } from "./terrain";
 
 // ゲーム本体。React には依存せず、画面表示用の情報だけ onHud で外へ渡す。
 
@@ -39,27 +40,55 @@ const MAG_SIZE = 30;
 const FIRE_INTERVAL = 0.11;
 const RELOAD_TIME = 1.3;
 
+const PLAYER_HEIGHT = 1.8;
+
 const ENEMY_RADIUS = 0.5;
+const ENEMY_HEIGHT = 2.2;
 const ENEMY_HP = 3;
 const ENEMY_DAMAGE = 10;
 const ENEMY_ATTACK_INTERVAL = 0.8;
 const MAX_ENEMIES = 40;
 
-interface Box {
+// ドローン（空を飛ぶ敵）
+const DRONE_HP = 2;
+const DRONE_DAMAGE = 15;
+const DRONE_SPEED = 7; // 上空を回るときの速さ
+const DRONE_DIVE_SPEED = 16; // 急降下の速さ
+const DRONE_START_TIME = 15; // 開始から何秒でドローンが出始めるか
+const MAX_DRONES = 6;
+
+/** 地上の敵が高台へ登るための目印（坂の下と上） */
+interface Zone {
   minX: number;
   maxX: number;
   minZ: number;
   maxZ: number;
+  top: number;
+  rampLow: THREE.Vector2;
+  rampHigh: THREE.Vector2;
 }
 
+type DronePhase = "circle" | "aim" | "dive" | "recover";
+
 interface Enemy {
+  kind: "ground" | "drone";
   group: THREE.Group;
   bodyMat: THREE.MeshStandardMaterial;
   hp: number;
   attackCd: number;
   flash: number;
+  // 地上の敵
   sideSign: number;
   sideTimer: number;
+  velY: number;
+  onGround: boolean;
+  // ドローン
+  phase: DronePhase;
+  phaseTimer: number;
+  orbit: number;
+  diveDir: THREE.Vector3;
+  rotors: THREE.Object3D[];
+  eyeMat?: THREE.MeshStandardMaterial;
 }
 
 interface Effect {
@@ -81,7 +110,8 @@ export class Game {
   private disposed = false;
   private sky!: ReturnType<typeof createSky>;
 
-  private boxes: Box[] = [];
+  private solids: Solid[] = [];
+  private zones: Zone[] = [];
   private solidMeshes: THREE.Object3D[] = [];
   private enemies: Enemy[] = [];
   private effects: Effect[] = [];
@@ -94,10 +124,21 @@ export class Game {
   private enemyHeadGeo = new THREE.SphereGeometry(0.32, 12, 10);
   private enemyHeadMat = new THREE.MeshStandardMaterial({ color: 0xffd9a0, roughness: 0.55 });
 
+  // ドローンの部品（全機で使い回す）
+  private droneBodyGeo = new THREE.SphereGeometry(0.38, 16, 12);
+  private droneArmGeo = new THREE.BoxGeometry(1.5, 0.06, 0.1);
+  private droneRotorGeo = new THREE.CylinderGeometry(0.26, 0.26, 0.02, 16);
+  private droneEyeGeo = new THREE.SphereGeometry(0.11, 12, 8);
+  private droneFrameMat = new THREE.MeshStandardMaterial({ color: 0x23272e, roughness: 0.4, metalness: 0.6 });
+  private droneRotorMat = new THREE.MeshStandardMaterial({
+    color: 0x111111,
+    transparent: true,
+    opacity: 0.55,
+  });
+
   // プレイヤーの状態
   private pos = new THREE.Vector3(0, 0, 0); // 足元の位置
-  private velY = 0;
-  private onGround = true;
+  private body = { velY: 0, onGround: true }; // 上下の速さと、床に立っているか
   private yaw = 0;
   private pitch = 0;
   private keys = new Set<string>();
@@ -253,26 +294,56 @@ export class Game {
     this.addBox(-ARENA - t / 2, 0, t, L, h, wallMat, false);
     this.addBox(ARENA + t / 2, 0, t, L, h, wallMat, false);
 
-    // 遮蔽物（x, z, 幅, 奥行き, 高さ）
-    const crateMat = wood;
-    const blockMat = metal;
+    // ---- 高台・坂・橋 ----
+    // 地図（上から見て、プレイヤーは中央で北＝画面奥を向いて始まる）
+    //   北の高台A ──橋── 北東の塔E
+    //   西の塔W ──橋── 南の高台B
+    // それぞれ坂で地面とつながる。橋の下はくぐれる。
+    const H = 3; // 高台の高さ
+    // 北の高台A と、そこへ登る坂（南から北へ登る）
+    this.addBox(0, -15, 10, 6, H, concrete, true);
+    this.addRamp(-1.5, 1.5, -12, -5, "z", -5, -12, H, metal);
+    this.addZone(-5, 5, -18, -12, H, [0, -3.5], [0, -13]);
+    // 南の高台B（北から南へ登る）
+    this.addBox(0, 15, 10, 6, H, concrete, true);
+    this.addRamp(-1.5, 1.5, 5, 12, "z", 5, 12, H, metal);
+    this.addZone(-5, 5, 12, 18, H, [0, 3.5], [0, 13]);
+    // 北東の塔E（南から北へ登る坂）と、高台Aへの橋
+    this.addBox(19, -15, 6, 6, H, concrete, true);
+    this.addRamp(17.5, 20.5, -12, -5, "z", -5, -12, H, metal);
+    this.addZone(16, 22, -18, -12, H, [19, -3.5], [19, -13]);
+    this.addBox(10.5, -15, 11, 2, 0.4, metal, true, H - 0.4);
+    // 南西の塔W（北から南へ登る坂）と、高台Bへの橋
+    this.addBox(-19, 15, 6, 6, H, concrete, true);
+    this.addRamp(-20.5, -17.5, 5, 12, "z", 5, 12, H, metal);
+    this.addZone(-22, -16, 12, 18, H, [-19, 3.5], [-19, 13]);
+    this.addBox(-10.5, 15, 11, 2, 0.4, metal, true, H - 0.4);
+    // 高台の上の遮蔽物
+    this.addBox(3.5, -16.8, 1.4, 1.4, 1.2, wood, true, H);
+    this.addBox(-3.5, 16.8, 1.4, 1.4, 1.2, wood, true, H);
+    this.addBox(20.5, -16.5, 1.4, 1.4, 1.2, wood, true, H);
+    this.addBox(-20.5, 16.5, 1.4, 1.4, 1.2, wood, true, H);
+
+    // ---- 地上の遮蔽物（x, z, 幅, 奥行き, 高さ）----
     const layout: [number, number, number, number, number, Surface][] = [
-      [8, -6, 3, 3, 3, crateMat],
-      [-9, -8, 2.5, 6, 3.2, blockMat],
-      [-6, 9, 6, 2.5, 3.2, blockMat],
-      [10, 9, 3, 3, 3, crateMat],
-      [18, -16, 8, 2, 3.5, blockMat],
-      [-18, 16, 8, 2, 3.5, blockMat],
-      [-19, -17, 3, 3, 3, crateMat],
-      [19, 18, 3, 3, 3, crateMat],
-      [0, -18, 2.5, 2.5, 4, crateMat],
-      [0, 19, 2.5, 2.5, 4, crateMat],
-      [21, 0, 2, 7, 3.2, blockMat],
-      [-21, 0, 2, 7, 3.2, blockMat],
+      [8, -6, 3, 3, 3, wood],
+      [-9, -6, 2.5, 5, 3.2, metal],
+      [-8, 7, 6, 2.5, 3.2, metal],
+      [9, 8, 3, 3, 3, wood],
+      [23, 2, 2, 7, 3.2, metal],
+      [-23, -2, 2, 7, 3.2, metal],
+      [-18, -17, 3, 3, 3, wood],
+      [18, 17, 3, 3, 3, wood],
+      [12, 22, 5, 2, 2.4, metal],
+      [-12, -22, 5, 2, 2.4, metal],
+      // 低い箱：飛び乗れる（ジャンプで登れる段差）
+      [-3, 25, 2, 2, 1, wood],
+      [3, -25, 2, 2, 1, wood],
     ];
     for (const [x, z, w, d, hh, m] of layout) this.addBox(x, z, w, d, hh, m, true);
   }
 
+  /** 箱を置く。y は箱の下の面の高さ（橋や台の上に置くとき用） */
   private addBox(
     x: number,
     z: number,
@@ -281,25 +352,86 @@ export class Game {
     h: number,
     surface: Surface,
     collide: boolean,
+    y = 0,
   ) {
     const mesh = new THREE.Mesh(worldScaledBox(w, h, d, surface.tile), surface.material);
-    mesh.position.set(x, h / 2, z);
+    mesh.position.set(x, y + h / 2, z);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     this.scene.add(mesh);
     this.solidMeshes.push(mesh);
     // 外周の壁は「範囲外に出さない」処理で止めるので、当たり判定リストには入れない
     if (collide) {
-      this.boxes.push({ minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2 });
+      this.solids.push({
+        minX: x - w / 2,
+        maxX: x + w / 2,
+        minZ: z - d / 2,
+        maxZ: z + d / 2,
+        bottom: y,
+        top: y + h,
+      });
     }
+  }
+
+  /** 坂を置く。axis の座標が low の所で高さ0、high の所で高さ h */
+  private addRamp(
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number,
+    axis: "x" | "z",
+    low: number,
+    high: number,
+    h: number,
+    surface: Surface,
+  ) {
+    const w = maxX - minX;
+    const d = maxZ - minZ;
+    const geo = toWedge(worldScaledBox(w, h, d, surface.tile), axis, low < high);
+    const mesh = new THREE.Mesh(geo, surface.material);
+    mesh.position.set((minX + maxX) / 2, h / 2, (minZ + maxZ) / 2);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    this.scene.add(mesh);
+    this.solidMeshes.push(mesh);
+    this.solids.push({
+      minX,
+      maxX,
+      minZ,
+      maxZ,
+      bottom: 0,
+      top: 0,
+      ramp: { axis, from: low, to: high, rampTop: h },
+    });
+  }
+
+  /** 高台の範囲と、そこへ登る坂の「下の入口」「上の出口」 */
+  private addZone(
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number,
+    top: number,
+    low: [number, number],
+    high: [number, number],
+  ) {
+    this.zones.push({
+      minX,
+      maxX,
+      minZ,
+      maxZ,
+      top,
+      rampLow: new THREE.Vector2(...low),
+      rampHigh: new THREE.Vector2(...high),
+    });
   }
 
   // ---- 状態の初期化 ----
 
   private resetPlayer() {
     this.pos.set(0, 0, 0);
-    this.velY = 0;
-    this.onGround = true;
+    this.body.velY = 0;
+    this.body.onGround = true;
     this.yaw = 0;
     this.pitch = 0;
     this.syncCamera();
@@ -422,19 +554,13 @@ export class Game {
       this.pos.z += (-cos * f - sin * s) * speed * dt;
     }
 
-    if (k.has("Space") && this.onGround) {
-      this.velY = JUMP_SPEED;
-      this.onGround = false;
-    }
-    this.velY -= GRAVITY * dt;
-    this.pos.y += this.velY * dt;
-    if (this.pos.y <= 0) {
-      this.pos.y = 0;
-      this.velY = 0;
-      this.onGround = true;
-    }
+    this.resolveCollision(this.pos, PLAYER_RADIUS, PLAYER_HEIGHT);
 
-    this.resolveCollision(this.pos, PLAYER_RADIUS);
+    if (k.has("Space") && this.body.onGround) {
+      this.body.velY = JUMP_SPEED;
+      this.body.onGround = false;
+    }
+    moveVertical(this.solids, this.pos, this.body, PLAYER_HEIGHT, GRAVITY, dt);
     this.syncCamera();
   }
 
@@ -443,32 +569,9 @@ export class Game {
     this.camera.rotation.set(this.pitch, this.yaw, 0);
   }
 
-  /** 円（プレイヤーや敵）が箱や壁にめり込んでいたら外へ押し出す */
-  private resolveCollision(p: THREE.Vector3, r: number) {
-    for (const b of this.boxes) {
-      const cx = Math.max(b.minX, Math.min(b.maxX, p.x));
-      const cz = Math.max(b.minZ, Math.min(b.maxZ, p.z));
-      const dx = p.x - cx;
-      const dz = p.z - cz;
-      const d2 = dx * dx + dz * dz;
-      if (d2 >= r * r) continue;
-      if (d2 > 1e-8) {
-        const d = Math.sqrt(d2);
-        p.x = cx + (dx / d) * r;
-        p.z = cz + (dz / d) * r;
-      } else {
-        // 中心が箱の中に入ってしまった場合は、一番近い面から出す
-        const left = p.x - b.minX;
-        const right = b.maxX - p.x;
-        const near = p.z - b.minZ;
-        const far = b.maxZ - p.z;
-        const m = Math.min(left, right, near, far);
-        if (m === left) p.x = b.minX - r;
-        else if (m === right) p.x = b.maxX + r;
-        else if (m === near) p.z = b.minZ - r;
-        else p.z = b.maxZ + r;
-      }
-    }
+  /** 円（プレイヤーや敵）が壁になる地形にめり込んでいたら外へ押し出し、外周の壁の内側に収める */
+  private resolveCollision(p: THREE.Vector3, r: number, height: number) {
+    pushOut(this.solids, p, r, height);
     const lim = ARENA - r;
     p.x = Math.max(-lim, Math.min(lim, p.x));
     p.z = Math.max(-lim, Math.min(lim, p.z));
@@ -534,7 +637,8 @@ export class Game {
         enemy.flash = 0.1;
         hitCount++;
         if (enemy.hp <= 0) {
-          score += head ? 150 : 100;
+          // 頭を撃ち抜くか、ドローンを落とすと高得点
+          score += head || enemy.kind === "drone" ? 150 : 100;
           this.killEnemy(enemy);
           this.beep(700, 0.12, "sine", 0.07, 300);
         } else {
@@ -597,11 +701,18 @@ export class Game {
     if (this.spawnTimer > 0) return;
     // 時間がたつほど湧く間隔が短くなる
     this.spawnTimer = Math.max(0.45, 2.2 - this.elapsed * 0.02);
-    if (this.enemies.length < MAX_ENEMIES) this.spawnEnemy();
+    if (this.enemies.length >= MAX_ENEMIES) return;
+    const drones = this.enemies.filter((e) => e.kind === "drone").length;
+    // 開始からしばらくたつと、3回に1回くらいドローンが来る
+    if (this.elapsed > DRONE_START_TIME && drones < MAX_DRONES && Math.random() < 0.33) {
+      this.spawnDrone();
+    } else {
+      this.spawnGround();
+    }
   }
 
-  private spawnEnemy() {
-    // 外周のどこか、プレイヤーから離れた場所に出す
+  /** 外周のどこか、プレイヤーから離れた場所 */
+  private pickSpawnPoint() {
     const p = new THREE.Vector3();
     for (let i = 0; i < 10; i++) {
       const edge = ARENA - 1.5;
@@ -613,7 +724,30 @@ export class Game {
       else p.set(edge, 0, along);
       if (Math.hypot(p.x - this.pos.x, p.z - this.pos.z) > 14) break;
     }
+    return p;
+  }
 
+  private newEnemy(kind: Enemy["kind"], group: THREE.Group, bodyMat: THREE.MeshStandardMaterial, hp: number): Enemy {
+    return {
+      kind,
+      group,
+      bodyMat,
+      hp,
+      attackCd: 0.4,
+      flash: 0,
+      sideSign: Math.random() < 0.5 ? -1 : 1,
+      sideTimer: 0,
+      velY: 0,
+      onGround: true,
+      phase: "circle",
+      phaseTimer: 2 + Math.random() * 2,
+      orbit: Math.random() * Math.PI * 2,
+      diveDir: new THREE.Vector3(),
+      rotors: [],
+    };
+  }
+
+  private spawnGround() {
     const bodyMat = new THREE.MeshStandardMaterial({ color: 0xd0342c, roughness: 0.6 });
     const group = new THREE.Group();
     const body = new THREE.Mesh(this.enemyBodyGeo, bodyMat);
@@ -623,28 +757,59 @@ export class Game {
     head.position.y = 1.95;
     head.castShadow = true;
     group.add(body, head);
-    group.position.copy(p);
-    this.resolveCollision(group.position, ENEMY_RADIUS);
+    group.position.copy(this.pickSpawnPoint());
+    this.resolveCollision(group.position, ENEMY_RADIUS, ENEMY_HEIGHT);
     this.scene.add(group);
 
-    const enemy: Enemy = {
-      group,
-      bodyMat,
-      hp: ENEMY_HP,
-      attackCd: 0.4,
-      flash: 0,
-      sideSign: Math.random() < 0.5 ? -1 : 1,
-      sideTimer: 0,
-    };
+    const enemy = this.newEnemy("ground", group, bodyMat, ENEMY_HP);
     body.userData.enemy = enemy;
     head.userData.enemy = enemy;
     head.userData.head = true;
     this.enemies.push(enemy);
   }
 
+  private spawnDrone() {
+    // 胴体（撃たれると白く光る）・4本の腕・回るプロペラ・赤く光る目
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x3b4250, roughness: 0.35, metalness: 0.6 });
+    const eyeMat = new THREE.MeshStandardMaterial({ color: 0x220000, emissive: 0xff2a1a, emissiveIntensity: 3 });
+    const group = new THREE.Group();
+    const body = new THREE.Mesh(this.droneBodyGeo, bodyMat);
+    body.scale.set(1, 0.55, 1);
+    body.castShadow = true;
+    const eye = new THREE.Mesh(this.droneEyeGeo, eyeMat);
+    eye.position.set(0, -0.05, 0.33);
+    group.add(body, eye);
+    const enemy = this.newEnemy("drone", group, bodyMat, DRONE_HP);
+    enemy.eyeMat = eyeMat;
+    for (const angle of [Math.PI / 4, -Math.PI / 4]) {
+      const arm = new THREE.Mesh(this.droneArmGeo, this.droneFrameMat);
+      arm.rotation.y = angle;
+      arm.castShadow = true;
+      group.add(arm);
+      arm.userData.enemy = enemy;
+    }
+    for (const [x, z] of [[0.53, 0.53], [-0.53, 0.53], [0.53, -0.53], [-0.53, -0.53]]) {
+      const rotor = new THREE.Mesh(this.droneRotorGeo, this.droneRotorMat);
+      rotor.position.set(x, 0.08, z);
+      group.add(rotor);
+      rotor.userData.enemy = enemy;
+      enemy.rotors.push(rotor);
+    }
+    const p = this.pickSpawnPoint();
+    p.y = 12 + Math.random() * 4;
+    group.position.copy(p);
+    this.scene.add(group);
+    body.userData.enemy = enemy;
+    eye.userData.enemy = enemy;
+    this.enemies.push(enemy);
+    // 出現の合図（高い音）
+    this.beep(1400, 0.12, "sine", 0.03, 1800);
+  }
+
   private removeEnemy(e: Enemy) {
     this.scene.remove(e.group);
     e.bodyMat.dispose();
+    e.eyeMat?.dispose();
   }
 
   private killEnemy(e: Enemy) {
@@ -653,51 +818,23 @@ export class Game {
     if (i >= 0) this.enemies.splice(i, 1);
   }
 
+  /** プレイヤーが乗っている高台（地面にいるときは null） */
+  private zoneOf(x: number, z: number, y: number) {
+    for (const zn of this.zones) {
+      if (y > zn.top - 0.6 && x > zn.minX - 0.6 && x < zn.maxX + 0.6 && z > zn.minZ - 0.6 && z < zn.maxZ + 0.6) {
+        return zn;
+      }
+    }
+    return null;
+  }
+
   private updateEnemies(dt: number) {
-    const speed = 2.6 + Math.min(2.6, this.elapsed * 0.015);
-    let hp = this.hud.hp;
-    let hurt = this.hud.hurt;
+    const dmg = { hp: this.hud.hp, hurt: this.hud.hurt };
+    const playerZone = this.zoneOf(this.pos.x, this.pos.z, this.pos.y);
 
     for (const e of this.enemies) {
-      const p = e.group.position;
-      let dx = this.pos.x - p.x;
-      let dz = this.pos.z - p.z;
-      const dist = Math.hypot(dx, dz) || 1e-6;
-      dx /= dist;
-      dz /= dist;
-
-      const reach = PLAYER_RADIUS + ENEMY_RADIUS + 0.25;
-      if (dist > reach - 0.1) {
-        let mx = dx;
-        let mz = dz;
-        // 箱に引っかかっているあいだは横にずれて回り込む
-        if (e.sideTimer > 0) {
-          e.sideTimer -= dt;
-          mx = -dz * e.sideSign + dx * 0.3;
-          mz = dx * e.sideSign + dz * 0.3;
-          const l = Math.hypot(mx, mz);
-          mx /= l;
-          mz /= l;
-        }
-        const ox = p.x;
-        const oz = p.z;
-        const step = speed * dt;
-        p.x += mx * step;
-        p.z += mz * step;
-        this.resolveCollision(p, ENEMY_RADIUS);
-        const moved = Math.hypot(p.x - ox, p.z - oz);
-        if (e.sideTimer <= 0 && moved < step * 0.35) e.sideTimer = 0.7;
-      }
-
-      e.group.rotation.y = Math.atan2(dx, dz);
-
-      // 攻撃（近くにいて、プレイヤーが高く跳んでいないとき）
-      e.attackCd -= dt;
-      if (dist < reach + 0.15 && this.pos.y < 1.6 && e.attackCd <= 0) {
-        e.attackCd = ENEMY_ATTACK_INTERVAL;
-        hp -= ENEMY_DAMAGE;
-        hurt++;
-      }
+      if (e.kind === "ground") this.updateGroundEnemy(e, dt, playerZone, dmg);
+      else this.updateDrone(e, dt, dmg);
 
       if (e.flash > 0) {
         e.flash -= dt;
@@ -705,12 +842,14 @@ export class Game {
       }
     }
 
-    // 敵どうしが重ならないように押し分ける
+    // 地上の敵どうしが重ならないように押し分ける（高さが違えば押さない）
+    const ground = this.enemies.filter((e) => e.kind === "ground");
     const min = ENEMY_RADIUS * 2;
-    for (let i = 0; i < this.enemies.length; i++) {
-      for (let j = i + 1; j < this.enemies.length; j++) {
-        const a = this.enemies[i].group.position;
-        const b = this.enemies[j].group.position;
+    for (let i = 0; i < ground.length; i++) {
+      for (let j = i + 1; j < ground.length; j++) {
+        const a = ground[i].group.position;
+        const b = ground[j].group.position;
+        if (Math.abs(a.y - b.y) > 1) continue;
         const dx = b.x - a.x;
         const dz = b.z - a.z;
         const d = Math.hypot(dx, dz);
@@ -724,17 +863,150 @@ export class Game {
       }
     }
 
-    if (hurt !== this.hud.hurt) {
+    if (dmg.hurt !== this.hud.hurt) {
       this.beep(110, 0.15, "sawtooth", 0.08, 60);
-      if (hp <= 0) {
-        this.emit({ hp: 0, hurt, status: "over" });
+      if (dmg.hp <= 0) {
+        this.emit({ hp: 0, hurt: dmg.hurt, status: "over" });
         this.firing = false;
         this.keys.clear();
         if (this.locked) document.exitPointerLock();
       } else {
-        this.emit({ hp, hurt });
+        this.emit({ hp: dmg.hp, hurt: dmg.hurt });
       }
     }
+  }
+
+  private updateGroundEnemy(
+    e: Enemy,
+    dt: number,
+    playerZone: Zone | null,
+    dmg: { hp: number; hurt: number },
+  ) {
+    const speed = 2.6 + Math.min(2.6, this.elapsed * 0.015);
+    const p = e.group.position;
+
+    // 行き先：プレイヤーが高台の上で、自分がまだ下にいるなら、まず坂の入口→坂の上を目指す
+    let tx = this.pos.x;
+    let tz = this.pos.z;
+    if (playerZone && p.y < playerZone.top - 0.5) {
+      const { rampLow, rampHigh } = playerZone;
+      // 「入口→坂の上」の通り道の上にいるか（通り道の向きに測った進み具合 t と、道からの横ずれ side）
+      const ax = rampHigh.x - rampLow.x;
+      const az = rampHigh.y - rampLow.y;
+      const len2 = ax * ax + az * az;
+      const t = ((p.x - rampLow.x) * ax + (p.z - rampLow.y) * az) / len2;
+      const side = Math.abs((p.x - rampLow.x) * az - (p.z - rampLow.y) * ax) / Math.sqrt(len2);
+      const onPath = t > -0.08 && t < 1.1 && side < 1.3;
+      const wp = onPath ? rampHigh : rampLow;
+      tx = wp.x;
+      tz = wp.y;
+    }
+
+    let dx = tx - p.x;
+    let dz = tz - p.z;
+    const dist = Math.hypot(dx, dz) || 1e-6;
+    dx /= dist;
+    dz /= dist;
+
+    const toPlayer = Math.hypot(this.pos.x - p.x, this.pos.z - p.z);
+    const reach = PLAYER_RADIUS + ENEMY_RADIUS + 0.25;
+    if (toPlayer > reach - 0.1 || Math.abs(this.pos.y - p.y) > 1) {
+      let mx = dx;
+      let mz = dz;
+      // 何かに引っかかっているあいだは横にずれて回り込む
+      if (e.sideTimer > 0) {
+        e.sideTimer -= dt;
+        mx = -dz * e.sideSign + dx * 0.3;
+        mz = dx * e.sideSign + dz * 0.3;
+        const l = Math.hypot(mx, mz);
+        mx /= l;
+        mz /= l;
+      }
+      const ox = p.x;
+      const oz = p.z;
+      const step = speed * dt;
+      p.x += mx * step;
+      p.z += mz * step;
+      this.resolveCollision(p, ENEMY_RADIUS, ENEMY_HEIGHT);
+      const moved = Math.hypot(p.x - ox, p.z - oz);
+      if (e.sideTimer <= 0 && moved < step * 0.35) e.sideTimer = 0.7;
+    }
+    moveVertical(this.solids, p, e, ENEMY_HEIGHT, GRAVITY, dt);
+
+    e.group.rotation.y = Math.atan2(this.pos.x - p.x, this.pos.z - p.z);
+
+    // 攻撃（すぐ近くにいて、高さもほぼ同じとき）
+    e.attackCd -= dt;
+    if (toPlayer < reach + 0.15 && Math.abs(this.pos.y - p.y) < 1.4 && e.attackCd <= 0) {
+      e.attackCd = ENEMY_ATTACK_INTERVAL;
+      dmg.hp -= ENEMY_DAMAGE;
+      dmg.hurt++;
+    }
+  }
+
+  /**
+   * ドローンの動き：
+   * circle  … プレイヤーの上空を回りながら様子を見る
+   * aim     … 一瞬止まって目が強く光る（急降下の予告）
+   * dive    … プレイヤーに向かって一直線に突っ込む
+   * recover … 当たっても外れても、上空へ戻る
+   */
+  private updateDrone(e: Enemy, dt: number, dmg: { hp: number; hurt: number }) {
+    const p = e.group.position;
+    const chest = new THREE.Vector3(this.pos.x, this.pos.y + 1.2, this.pos.z);
+    for (const r of e.rotors) r.rotation.y += dt * 40;
+    e.phaseTimer -= dt;
+
+    if (e.phase === "circle" || e.phase === "recover") {
+      e.orbit += dt * 0.6;
+      const radius = 9;
+      const target = new THREE.Vector3(
+        this.pos.x + Math.cos(e.orbit) * radius,
+        Math.max(this.pos.y, 0) + 7 + Math.sin(e.orbit * 2) * 1.2,
+        this.pos.z + Math.sin(e.orbit) * radius,
+      );
+      const toT = target.sub(p);
+      const len = toT.length();
+      const speed = e.phase === "recover" ? DRONE_SPEED * 1.3 : DRONE_SPEED;
+      if (len > 0.01) p.addScaledVector(toT, Math.min(1, (speed * dt) / len));
+      e.group.lookAt(chest);
+      if (e.phaseTimer <= 0) {
+        if (e.phase === "recover") {
+          e.phase = "circle";
+          e.phaseTimer = 2.5 + Math.random() * 2;
+        } else {
+          e.phase = "aim";
+          e.phaseTimer = 0.6;
+          this.beep(1200, 0.25, "square", 0.02, 2200);
+        }
+      }
+    } else if (e.phase === "aim") {
+      e.group.lookAt(chest);
+      if (e.eyeMat) e.eyeMat.emissiveIntensity = 3 + Math.sin(performance.now() / 30) * 3 + 4;
+      if (e.phaseTimer <= 0) {
+        e.phase = "dive";
+        e.phaseTimer = 2;
+        e.diveDir.copy(chest).sub(p).normalize();
+        if (e.eyeMat) e.eyeMat.emissiveIntensity = 3;
+      }
+    } else if (e.phase === "dive") {
+      p.addScaledVector(e.diveDir, DRONE_DIVE_SPEED * dt);
+      // 地面や台にぶつかったら止まって戻る
+      const floor = groundAt(this.solids, p.x, p.z, p.y) + 0.4;
+      const hitPlayer = p.distanceTo(chest) < 1.1;
+      if (hitPlayer) {
+        dmg.hp -= DRONE_DAMAGE;
+        dmg.hurt++;
+      }
+      if (hitPlayer || p.y < floor || e.phaseTimer <= 0) {
+        p.y = Math.max(p.y, floor);
+        e.phase = "recover";
+        e.phaseTimer = 1.5;
+      }
+    }
+    const lim = ARENA - 1;
+    p.x = THREE.MathUtils.clamp(p.x, -lim, lim);
+    p.z = THREE.MathUtils.clamp(p.z, -lim, lim);
   }
 
   // ---- 音（素材ファイルを使わず、その場で簡単な音を鳴らす） ----
